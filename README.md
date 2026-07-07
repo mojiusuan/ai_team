@@ -72,7 +72,7 @@ STEPFUN_API_KEY=sk-xxx
 {
   "mcpServers": {
     "ai-team": {
-      "command": "python",
+      "command": "python3",
       "args": ["C:/Users/23600/ai-team-server/ai-team-mcp.py"]
     }
   }
