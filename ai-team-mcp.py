@@ -2,16 +2,25 @@
 """
 AI Team MCP Server — 五个国产 AI 组成的协作团队
 
-九个 MCP Tools：
+十一个 MCP Tools：
   qwen_vision    — Qwen 看图
   kimi_review    — Kimi 审查代码
   deepseek_reason— DeepSeek 深度推理
   stepfun_verify — StepFun 验证结论
   ai_chat        — 自由对话（跟任意一个 AI 聊天）
-  ai_pipeline    — 串联接力 (A→B→C)
-  ai_panel       — 圆桌讨论 ⭐（核心功能，支持 save_to 持久化）
-  ai_debate      — 一对一辩论（正反方结构化辩论）
+  ai_pipeline    — 串联接力（A→B→C，支持自动重试）
+  ai_panel       — 圆桌讨论 ⭐（核心功能，支持 save_to + 结构化总结）
+  ai_evaluate    — 多模型评估 🆕（多 AI 回答 + 多维打分排名）
+  ai_debate      — 一对一辩论（结构化辩论 + 数字评分矩阵）
   health_check   — 健康检查（检测所有 AI 连通性）
+  check_balance  — 余额查询 💰（查询 DeepSeek/Kimi/StepFun 剩余额度）
+
+v2.1 升级：
+  - call_ai 自动重试（指数退避）+ Token 用量追踪
+  - ai_pipeline 支持 max_retries 参数
+  - ai_debate 裁判输出结构化评分矩阵（4维 × 1-10分）
+  - ai_panel 总结输出共识表格 + 分歧矩阵 + 风险排序
+  - check_balance 一键查询多平台 API 余额
 """
 
 import os
@@ -22,6 +31,7 @@ import random
 from typing import Optional
 
 from openai import AsyncOpenAI
+import httpx
 from mcp.server.fastmcp import FastMCP
 
 # 加载 .env 文件（优先级：~/ai-team-server/.env > 当前目录 .env）
@@ -49,7 +59,7 @@ CONFIG = {
     "qwen": {
         "api_key": os.getenv("QWEN_API_KEY", ""),
         "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-        "vision_model": "qwen-vl-max-latest",
+        "vision_model": "qwen-vl-max",
         "text_model": "qwen3.5-plus",
         "label": "Qwen 视觉专家",
         "temperature": 0.7,
@@ -71,7 +81,7 @@ CONFIG = {
     "stepfun": {
         "api_key": os.getenv("STEPFUN_API_KEY", ""),
         "base_url": "https://api.stepfun.com/v1",
-        "model": "step-2-16k",
+        "model": "step-1o-turbo-vision",
         "label": "StepFun 魔鬼代言人",
         "temperature": 0.7,
     },
@@ -121,38 +131,84 @@ async def call_ai(
     model_override: str = None,
     temperature: float = None,
     max_tokens: int = 4096,
+    max_retries: int = 0,
 ) -> str:
-    """调用 AI，返回文本响应。失败时返回错误信息而不是抛异常。"""
-    try:
-        client, model, label = get_client(ai_name)
-        model = model_override or model
+    """调用 AI，返回文本响应。支持自动重试（网络错误、限流、服务端错误）。"""
+    last_error = None
 
-        # 使用 AI 专属的 temperature（如果调用方没有显式指定）
-        if temperature is None:
-            if ai_name == "glm-5":
-                temperature = 0.7  # GLM-5 走 DashScope，用默认值
+    for attempt in range(max_retries + 1):
+        try:
+            client, model, label = get_client(ai_name)
+            model = model_override or model
+
+            # 使用 AI 专属的 temperature（如果调用方没有显式指定）
+            if temperature is None:
+                if ai_name == "glm-5":
+                    temperature = 0.7  # GLM-5 走 DashScope，用默认值
+                else:
+                    temperature = CONFIG[ai_name].get("temperature", 0.7)
+
+            if attempt > 0:
+                logger.info(f"🔄 重试第 {attempt} 次: {label} ({ai_name})")
             else:
-                temperature = CONFIG[ai_name].get("temperature", 0.7)
+                logger.info(f"Calling {label} ({ai_name}) with model {model}, temperature={temperature}")
 
-        logger.info(f"Calling {label} ({ai_name}) with model {model}, temperature={temperature}")
+            resp = await client.chat.completions.create(
+                model=model,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+            content = resp.choices[0].message.content or ""
+            finish_reason = resp.choices[0].finish_reason
+            if finish_reason == "length":
+                logger.warning(f"{label} ({ai_name}) 响应被截断！(finish_reason=length, max_tokens={max_tokens})")
+                content += "\n\n⚠️ [响应被截断，内容不完整]"
 
-        resp = await client.chat.completions.create(
-            model=model,
-            messages=messages,
-            temperature=temperature,
-            max_tokens=max_tokens,
-        )
-        content = resp.choices[0].message.content or ""
-        finish_reason = resp.choices[0].finish_reason
-        if finish_reason == "length":
-            logger.warning(f"{label} ({ai_name}) 响应被截断！(finish_reason=length, max_tokens={max_tokens})")
-            content += "\n\n⚠️ [响应被截断，内容不完整]"
-        logger.info(f"{label} responded with {len(content)} chars")
-        return content
+            # Token 用量追踪
+            usage_info = ""
+            if resp.usage:
+                pt, ct, tt = resp.usage.prompt_tokens, resp.usage.completion_tokens, resp.usage.total_tokens
+                logger.info(f"{label} responded: {len(content)} chars, tokens: {pt}+{ct}={tt}")
+                usage_info = f"\n> 📊 Token 用量：输入 {pt} + 输出 {ct} = {tt}"
+            else:
+                logger.info(f"{label} responded with {len(content)} chars")
 
-    except Exception as e:
-        logger.error(f"{ai_name} 调用失败: {e}")
-        return f"❌ {ai_name} 调用失败: {str(e)}"
+            return content + usage_info
+
+        except Exception as e:
+            last_error = e
+            is_retryable = False
+
+            # 判断是否可重试（字符串匹配 + OpenAI 异常类型双重检测）
+            error_str = str(e).lower()
+            if any(kw in error_str for kw in [
+                'timeout', 'connection', 'rate_limit', 'rate limit',
+                'server_error', 'server error', 'internal_server',
+                '503', '502', '504', '429', 'overloaded', 'capacity',
+            ]):
+                is_retryable = True
+
+            try:
+                from openai import (
+                    APITimeoutError, APIConnectionError, RateLimitError,
+                    InternalServerError,
+                )
+                if isinstance(e, (APITimeoutError, APIConnectionError, RateLimitError, InternalServerError)):
+                    is_retryable = True
+            except ImportError:
+                pass
+
+            if is_retryable and attempt < max_retries:
+                wait = 2 ** attempt  # 1s, 2s, 4s, 8s...
+                logger.warning(f"{ai_name} 调用失败（可重试），{wait}s 后重试 ({attempt + 1}/{max_retries}): {e}")
+                await asyncio.sleep(wait)
+            else:
+                logger.error(f"{ai_name} 调用失败: {e}")
+                return f"❌ {ai_name} 调用失败: {str(e)}"
+
+    logger.error(f"{ai_name} 重试 {max_retries} 次后仍然失败: {last_error}")
+    return f"❌ {ai_name} 重试 {max_retries} 次后仍然失败: {str(last_error)}"
 
 
 def format_discussion_log(discussion: dict, roles_map: dict) -> str:
@@ -462,14 +518,16 @@ async def ai_chat(ai: str, message: str) -> str:
 # Tool 6: ai_pipeline — 串联接力 (A→B→C)
 # ============================================================
 @mcp.tool()
-async def ai_pipeline(task: str, steps: str, image_url: str = "") -> str:
+async def ai_pipeline(task: str, steps: str, image_url: str = "", max_retries: int = 0) -> str:
     """
     按顺序调用多个 AI，每个 AI 看到上一个的输出后继续干活。
+    某步失败时不中断 pipeline，将错误信息传递给下一步继续。
 
     Args:
         task: 任务描述
         steps: 接力顺序，格式如 "deepseek→kimi" 或 "qwen→deepseek→stepfun"
         image_url: 可选，当第一步是 qwen 且需要看图时传入
+        max_retries: 每步失败最大重试次数（默认 0，不重试）
 
     Returns:
         完整接力记录 + 最终输出
@@ -477,6 +535,7 @@ async def ai_pipeline(task: str, steps: str, image_url: str = "") -> str:
     Examples:
         - steps="deepseek→kimi" → DeepSeek 写代码 → Kimi 审查
         - steps="qwen→deepseek→stepfun" → 看图 → 推理 → 验证
+        - steps="deepseek→kimi→stepfun" max_retries=2 → 每步失败最多重试 2 次
     """
     ai_list = [s.strip() for s in steps.split("→") if s.strip()]
     if len(ai_list) < 2:
@@ -507,13 +566,13 @@ async def ai_pipeline(task: str, steps: str, image_url: str = "") -> str:
                         {"type": "text", "text": task},
                     ],
                 }]
-                resp = await call_ai("qwen", messages, model_override=vision_model)
+                resp = await call_ai("qwen", messages, model_override=vision_model, max_retries=max_retries)
             else:
                 prompt = f"任务：{task}\n\n请完成你的部分，给出详细的分析和输出。"
                 messages = [{"role": "user", "content": prompt}]
-                resp = await call_ai(ai_name, messages)
+                resp = await call_ai(ai_name, messages, max_retries=max_retries)
         else:
-            # 后续步骤：看到上一步的输出
+            # 后续步骤：看到上一步的输出（包括错误信息）
             prev_label = outputs[-1][2] if len(outputs) > 0 else ""
             prev_ai = outputs[-1][0] if len(outputs) > 0 else ""
             prompt = f"""原始任务：{task}
@@ -523,9 +582,9 @@ async def ai_pipeline(task: str, steps: str, image_url: str = "") -> str:
 {previous_output}
 ---
 
-请基于以上信息，从你的专业角度继续完成工作。"""
+请基于以上信息，从你的专业角度继续完成工作。如果上一步的输出包含错误信息，请尝试独立完成该部分。"""
             messages = [{"role": "user", "content": prompt}]
-            resp = await call_ai(ai_name, messages)
+            resp = await call_ai(ai_name, messages, max_retries=max_retries)
 
         outputs.append((ai_name, resp, label))
         previous_output = resp
@@ -736,19 +795,31 @@ async def ai_panel(
 ## 全部讨论记录（已压缩长发言）
 {compressed_log}
 
-请输出最终综合方案：
+请严格按以下结构输出最终综合方案：
 
 ### 🟢 共识点
-（列出所有专家达成一致的核心观点，要具体）
 
-### 🟡 分歧点
-（列出仍存在分歧的观点，说明各方立场和理由）
+用表格呈现所有专家达成一致的核心观点：
+
+| # | 共识观点 | 支持专家 | 重要程度 |
+|---|---------|---------|---------|
+| 1 | 具体共识 | 专家列表 | 🔴核心 / 🟡重要 / 🟢补充 |
+
+### 🟡 分歧点与立场矩阵
+
+| 分歧议题 | 观点A（支持者） | 观点B（支持者） | 能否调和？ |
+|---------|---------------|---------------|----------|
+| 具体议题 | 观点+支持者 | 观点+支持者 | ✅是 / ⚠️部分 / ❌否 |
 
 ### 🔴 风险与注意事项
-（综合专家们提到的风险、边界条件、安全隐患）
+按严重程度排序（🔴致命 > 🟡严重 > 🟢一般），每个风险说明：触发条件、影响范围、缓解措施。
 
 ### ✅ 最终建议
-（综合各方观点，给出最终的行动方案。包括：推荐方案、关键技术选型、实施步骤、需要进一步确认的事项）"""
+综合各方观点，给出最终的行动方案：
+- **推荐方案**：具体描述
+- **关键技术选型**：明确的技术栈选择及理由
+- **实施步骤**：分阶段执行计划
+- **需要进一步确认的事项**：悬而未决、需要外部输入的问题"""
 
     messages = [{"role": "user", "content": summary_prompt}]
     summary = await call_ai(moderator, messages, max_tokens=max_tokens_per_speaker * 2)
@@ -983,7 +1054,116 @@ async def ai_panel(
 
 
 # ============================================================
-# Tool 8: ai_debate — 一对一辩论
+# Tool 8: ai_evaluate — 多模型评估 🆕
+# ============================================================
+@mcp.tool()
+async def ai_evaluate(
+    question: str,
+    models: str = "deepseek,qwen,kimi",
+    judge_model: str = "stepfun",
+    dimensions: str = "",
+) -> str:
+    """
+    将同一个问题发给多个 AI，然后由评判 AI 从多维度打分排名。
+    适合选型决策、方案对比、多角度审视同一问题。
+
+    Args:
+        question: 要评估的问题/任务
+        models: 参与评估的 AI，逗号分隔。默认 deepseek,qwen,kimi
+        judge_model: 负责评分的 AI，默认 stepfun
+        dimensions: 自定义评估维度，逗号分隔。默认：准确性,全面性,逻辑性,创新性
+
+    Returns:
+        各 AI 的答案 + 评分矩阵 + 排名 + 综合建议
+
+    Examples:
+        - "ai_evaluate question='Python 和 Go 哪个更适合微服务'"
+        - "ai_evaluate models='deepseek,kimi,stepfun' question='设计一个用户认证系统'"
+    """
+    model_list = [m.strip() for m in models.split(",") if m.strip()]
+    if len(model_list) < 2:
+        return "❌ 至少需要 2 个 AI 参与评估"
+
+    for m in model_list + [judge_model]:
+        if m not in CONFIG and m != "glm-5":
+            return f"❌ 未知的 AI: {m}，可选: {', '.join(CONFIG.keys())}, glm-5"
+
+    if not dimensions:
+        dims = ["准确性", "全面性", "逻辑性", "创新性"]
+    else:
+        dims = [d.strip() for d in dimensions.split(",") if d.strip()]
+        if len(dims) < 2:
+            return "❌ 至少需要 2 个评估维度"
+
+    logger.info(f"Evaluate: {len(model_list)} models on '{question[:50]}...'")
+
+    # Step 1: 并行问所有 AI
+    async def ask_one(ai_name: str):
+        _, _, label = get_client(ai_name)
+        resp = await call_ai(ai_name, [{"role": "user", "content": question}])
+        return ai_name, resp, label
+
+    results = await asyncio.gather(*[ask_one(m) for m in model_list])
+
+    # Step 2: 评判 AI 打分
+    answers_text = ""
+    for i, (name, resp, label) in enumerate(results, 1):
+        truncated = resp[:3000] + ("\n...（已截断）" if len(resp) > 3000 else "")
+        answers_text += f"\n### AI {i}：{label}（{name}）\n{truncated}\n"
+
+    dims_str = "、".join(dims)
+    judge_prompt = f"""你是一位公正的 AI 评审专家。以下 {len(model_list)} 个 AI 对同一个问题给出了答案，请从 {dims_str} 等维度打分。
+
+## 问题
+{question}
+
+## 各 AI 的答案
+{answers_text}
+
+## 评分要求
+1. 每个维度 1-10 分（10 分为最优）
+2. 客观公正，不受答案长度或语气影响
+3. 给出每个 AI 的总体排名
+4. 简要说明各 AI 的优劣势
+
+## 输出格式
+请严格按以下格式输出：
+
+### 📊 评分矩阵
+
+| AI | {" | ".join(dims)} | 均分 |
+|----|{"|".join(["---"] * (len(dims) + 1))}|
+| AI名称 | 分数 | ... | 均分 |
+
+### 🏆 排名
+1. **第1名**：AI名称 — 核心理由
+2. **第2名**：...
+
+### 💡 综合建议
+（哪个答案最值得采纳？是否需要综合多个答案的优点？）"""
+
+    judgement = await call_ai(judge_model, [{"role": "user", "content": judge_prompt}], max_tokens=4096)
+
+    # Step 3: 组装输出
+    _, _, judge_label = get_client(judge_model)
+
+    parts = ["# 🏆 AI 多模型评估报告\n"]
+    parts.append(f"**问题：** {question}\n")
+    parts.append(f"**参评模型：** {', '.join(f'{r[2]}（{r[0]}）' for r in results)}\n")
+    parts.append(f"**评判：** {judge_label}（{judge_model}）\n")
+    parts.append(f"**评估维度：** {dims_str}\n")
+    parts.append("\n---\n")
+
+    for i, (name, resp, label) in enumerate(results, 1):
+        parts.append(f"\n## 📝 答案 {i}：{label}（{name}）\n\n{resp}\n")
+
+    parts.append(f"\n---\n\n## 📊 评判结果（{judge_label}）\n\n{judgement}\n")
+
+    return "\n".join(parts)
+
+
+# ============================================================
+# Tool 9: ai_debate — 一对一辩论
 # ============================================================
 @mcp.tool()
 async def ai_debate(
@@ -1120,11 +1300,28 @@ async def ai_debate(
 
 {debate_log}
 
-请给出：
+请按以下结构给出评判：
+
 1. **双方论点总结**：各方核心观点（各不超过 5 条）
-2. **逻辑质量评估**：哪方的论证更严密？有无逻辑漏洞？
-3. **胜负判定**：🏆 正方胜 / 反方胜 / 平局，并说明核心理由
-4. **最终建议**：抛开辩论立场，综合双方有价值的观点，给出实际可操作的建议"""
+
+2. **📊 结构化评分**（每项 1-10 分，10 分最优）：
+
+| 评分维度 | 正方（{pro_label}） | 反方（{con_label}） |
+|----------|---------------------|---------------------|
+| 逻辑严密性 | ? | ? |
+| 论据充分性 | ? | ? |
+| 反驳力度 | ? | ? |
+| 说服力 | ? | ? |
+
+3. **分项点评**：
+   - 逻辑严密性：双方论证链的完整性和漏洞
+   - 论据充分性：论据的质量、相关性和说服力
+   - 反驳力度：在攻防转换中的表现
+   - 说服力：综合印象
+
+4. **胜负判定**：🏆 正方胜 / 反方胜 / 平局，并说明核心理由
+
+5. **最终建议**：抛开辩论立场，综合双方有价值观点，给出实际可操作的建议"""
 
     judgement = await call_ai(judge, [{"role": "user", "content": judge_prompt}])
 
@@ -1165,7 +1362,7 @@ async def ai_debate(
 
 
 # ============================================================
-# Tool 9: health_check — 健康检查
+# Tool 10: health_check — 健康检查
 # ============================================================
 @mcp.tool()
 async def health_check() -> str:
@@ -1200,11 +1397,18 @@ async def health_check() -> str:
         _, _, label = get_client(ai_name)
         try:
             client, model, _ = get_client(ai_name)
+
+            # 根据 AI 选择 temperature（kimi-k2.6 只允许 temperature=1，不能设为 0）
+            if ai_name == "kimi":
+                ping_temperature = 1.0
+            else:
+                ping_temperature = 0
+
             resp = await client.chat.completions.create(
                 model=model,
                 messages=[{"role": "user", "content": "ping"}],
                 max_tokens=10,
-                temperature=0,
+                temperature=ping_temperature,
             )
             pong = (resp.choices[0].message.content or "").strip()
             return f"✅ **{ai_name}**（{label}）— 正常（model=`{model}`，pong=`{pong[:30]}`）"
@@ -1223,6 +1427,131 @@ async def health_check() -> str:
         f"**检查时间：** {timestamp}\n"
         f"**状态：** {ok_count}/{total} 正常\n\n"
         + "\n\n".join(results)
+    )
+
+
+# ============================================================
+# Tool 11: check_balance — 查询 API 余额 💰
+# ============================================================
+@mcp.tool()
+async def check_balance() -> str:
+    """
+    检查所有已配置 AI 的 API 剩余额度/余额。
+
+    支持的查询方式：
+    - DeepSeek：GET /user/balance（返回 CNY 余额）
+    - Kimi/Moonshot：GET /v1/users/me/balance
+    - StepFun：GET /v1/accounts（返回现金 + 赠送金）
+    - Qwen/GLM-5（DashScope）：无公开 API，需登录控制台查看
+
+    Returns:
+        每个 AI 的余额报告
+
+    Examples:
+        - "查一下各 AI 还剩多少余额"
+        - "check_balance"
+    """
+    from datetime import datetime
+
+    async def _get(url: str, api_key: str, timeout: float = 10.0) -> dict | str:
+        """发送 GET 请求，返回 JSON 或错误文本。"""
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                resp = await client.get(url, headers={"Authorization": f"Bearer {api_key}"})
+                if resp.status_code == 200:
+                    try:
+                        return resp.json()
+                    except Exception:
+                        return resp.text[:500]
+                else:
+                    return f"HTTP {resp.status_code}: {resp.text[:200]}"
+        except Exception as e:
+            return f"请求失败: {e}"
+
+    results: list[str] = []
+
+    # ═══ DeepSeek ═══
+    deepseek_key = os.getenv("DEEPSEEK_API_KEY", "")
+    if deepseek_key:
+        data = await _get("https://api.deepseek.com/user/balance", deepseek_key)
+        if isinstance(data, dict) and data.get("is_available") is not None:
+            av = "✅ 可用" if data["is_available"] else "❌ 不可用"
+            lines = [f"### 🔵 DeepSeek"]
+            lines.append(f"**状态：** {av}")
+            for bi in data.get("balance_infos", []):
+                currency = bi.get("currency", "?")
+                total = bi.get("total_balance", "?")
+                granted = bi.get("granted_balance", "?")
+                topped_up = bi.get("topped_up_balance", "?")
+                lines.append(f"- 💰 总余额：**{total} {currency}**")
+                lines.append(f"  - 充值余额：{topped_up} {currency}")
+                lines.append(f"  - 赠送余额：{granted} {currency}")
+            results.append("\n".join(lines))
+        else:
+            results.append(f"### 🔵 DeepSeek\n⚠️ 查询异常: {data}")
+    else:
+        results.append("### 🔵 DeepSeek\n⚪ 未配置 API Key")
+
+    # ═══ Kimi / Moonshot ═══
+    moonshot_key = os.getenv("MOONSHOT_API_KEY", "")
+    if moonshot_key:
+        data = await _get("https://api.moonshot.cn/v1/users/me/balance", moonshot_key)
+        if isinstance(data, dict):
+            # Moonshot 返回格式: {"data": {"total_balance": ..., "available_balance": ..., ...}}
+            d = data.get("data", data)
+            total = d.get("total_balance", "?")
+            available = d.get("available_balance", total)
+            voucher = d.get("voucher_balance", "?")
+            cash = d.get("cash_balance", "?")
+            lines = [f"### 🟣 Kimi / Moonshot"]
+            lines.append(f"- 💰 总余额：**{total}**")
+            if available != total:
+                lines.append(f"- ✅ 可用余额：**{available}**")
+            lines.append(f"  - 现金余额：{cash}")
+            lines.append(f"  - 赠送余额：{voucher}")
+            results.append("\n".join(lines))
+        else:
+            results.append(f"### 🟣 Kimi / Moonshot\n⚠️ 查询异常: {data}")
+    else:
+        results.append("### 🟣 Kimi / Moonshot\n⚪ 未配置 API Key")
+
+    # ═══ StepFun ═══
+    stepfun_key = os.getenv("STEPFUN_API_KEY", "")
+    if stepfun_key:
+        data = await _get("https://api.stepfun.com/v1/accounts", stepfun_key)
+        if isinstance(data, dict) and "balance" in data:
+            balance = data.get("balance", "?")
+            cash = data.get("total_cash_balance", "?")
+            voucher = data.get("total_voucher_balance", "?")
+            acct_type = data.get("type", "?")
+            lines = [f"### 🟠 StepFun"]
+            lines.append(f"- 账户类型：{acct_type}")
+            lines.append(f"- 💰 可用余额：**{balance}**")
+            lines.append(f"  - 现金余额：{cash}")
+            lines.append(f"  - 赠送余额：{voucher}")
+            results.append("\n".join(lines))
+        else:
+            results.append(f"### 🟠 StepFun\n⚠️ 查询异常: {data}")
+    else:
+        results.append("### 🟠 StepFun\n⚪ 未配置 API Key")
+
+    # ═══ Qwen / GLM-5 (DashScope) ═══
+    qwen_key = os.getenv("QWEN_API_KEY", "")
+    if qwen_key:
+        results.append(
+            "### 🔴 Qwen / GLM-5（DashScope）\n"
+            "⚠️ DashScope **无公开余额查询 API**，请登录控制台查看：\n"
+            "👉 https://dashscope.console.aliyun.com/overview"
+        )
+    else:
+        results.append("### 🔴 Qwen / GLM-5（DashScope）\n⚪ 未配置 API Key")
+
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    return (
+        f"# 💰 AI API 余额查询\n\n"
+        f"**查询时间：** {timestamp}\n\n"
+        + "\n\n".join(results)
+        + "\n\n---\n> 💡 提示：余额为 0 或接近 0 时请及时充值，避免影响正常使用。"
     )
 
 
